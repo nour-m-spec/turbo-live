@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="google-site-verification" content="YbLzx5WgM5PU7j1jgrpwVsAEw0XWwpowGYHBBDoQ67I" />
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏆</text></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏆</text></svg>">
 <title>👑 𝐓𝐮𝐫𝐛𝐨 𝐋𝐢𝐯𝐞 🏆 • @turboderby.live | Turbo Live أداة البث المباشر التحليلي لتيك توك</title>
 <meta name="description" content="أداة البث المباشر التحليلي لتيك توك 👑 𝐓𝐮𝐫𝐛𝐨 𝐋𝐢𝐯𝐞 🏆 • @turboderby.live (Turbo Live) مع ملعب تفاعلي 3D ومعلق صوتي عربي حي.">
 <meta name="robots" content="index, follow">
@@ -13,8 +13,10 @@
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak = function() { return false; };
   }
+  if (!location.hostname.includes('github.io')) {
+    document.write('<script src="/socket.io/socket.io.js"><\/script>');
+  }
 </script>
-<script src="/socket.io/socket.io.js"></script>
 <script src="https://unpkg.com" crossorigin="anonymous"></script>
 <style>
 
@@ -61,6 +63,7 @@ button { background: #10b981; color: #fff; cursor: pointer; width: 96%; }
   border-bottom: 4px solid rgba(0, 0, 0, 0.85) !important;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.7), inset 0 1px 1px rgba(255, 255, 255, 0.25) !important;
   transform: translateZ(12px);
+
 }
 
 .promo-ticker {
