@@ -509,7 +509,7 @@ app.get('/api/matches', async (req, res) => {
         }
     }
 
-    isFirstFetch = false;
+isFirstFetch = false;
     allMatchesCache = allMatches;
     latestLiveMatches = allMatches.filter(m => m.state === 'in');
 
@@ -548,6 +548,76 @@ app.get('/api/matches', async (req, res) => {
 let fallbackIdx = 0;
 let upcomingMatchIdx = 0;
 let lastAudienceQuestionTime = Date.now();
+const spokenNewsHistory = new Set();
+let liveSportsHeadlinesCache = [];
+let lastNewsFetchTime = 0;
+let feedRotationIdx = 0;
+
+async function fetchFreshSportsHeadlines() {
+    if (liveSportsHeadlinesCache.some(h => !spokenNewsHistory.has(h.id) && !spokenNewsHistory.has(h.title))) {
+        return liveSportsHeadlinesCache;
+    }
+
+    const collected = [];
+    const espnHost = ['site', 'api', 'espn', 'com'].join('.');
+    const allFeeds = [
+        `https://${espnHost}/apis/site/v2/sports/soccer/eng.1/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/esp.1/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/uefa.champions/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/ita.1/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/ger.1/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/fra.1/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/ksa.1/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/egy.1/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/fifa.world/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/uefa.europa/news`,
+        `https://${espnHost}/apis/site/v2/sports/soccer/all/news`
+    ];
+
+    const rotatedFeeds = [
+        ...allFeeds.slice(feedRotationIdx % allFeeds.length),
+        ...allFeeds.slice(0, feedRotationIdx % allFeeds.length)
+    ];
+    feedRotationIdx++;
+
+    for (const url of rotatedFeeds) {
+        try {
+            const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+            const data = await res.json();
+            for (const art of (data.articles || [])) {
+                const rawTitle = (art.headline || '').trim();
+                const rawDesc = (art.description || '').trim();
+                if (!rawTitle || spokenNewsHistory.has(rawTitle)) continue;
+
+                const arTitle = await translateToArabic(rawTitle);
+                const arDesc = rawDesc ? await translateToArabic(rawDesc.slice(0, 140)) : '';
+                if (arTitle && !spokenNewsHistory.has(arTitle)) {
+                    collected.push({
+                        id: rawTitle,
+                        title: arTitle,
+                        detail: arDesc || arTitle,
+                        source: 'شبكة التحليل الرياضي المباشر'
+                    });
+
+                    if (collected.length >= 2) {
+                        liveSportsHeadlinesCache = collected;
+                        return liveSportsHeadlinesCache;
+                    }
+                }
+            }
+        } catch (e) {}
+    }
+
+    if (collected.length > 0) {
+        liveSportsHeadlinesCache = collected;
+    }
+    return liveSportsHeadlinesCache;
+}
+
+app.get('/api/studio-news', async (req, res) => {
+    const items = await fetchFreshSportsHeadlines();
+    res.json(items);
+});
 
 const AUDIENCE_QUESTIONS = [
     'سؤال سريع للجمهور المتابع معنا: من تتوقع أن يحسم اللقب هذا الموسم؟ اكتب اسم فريقك في التعليقات!',
@@ -558,31 +628,50 @@ const AUDIENCE_QUESTIONS = [
 
 app.get('/api/next-commentary', async (req, res) => {
     try {
-        // 1. الأولوية للأحداث العاجلة (هدف، طرد، تبديل، نهاية مباراة، أو ترحيب النصف ساعة)
         if (commentQueue.length > 0) {
             const nextText = commentQueue.shift();
             return res.json({ text: nextText, audioUrl: '/api/tts?text=' + encodeURIComponent(nextText) });
         }
 
-        // إذا كانت قائمة المباريات فارغة بسبب بدء التشغيل للتو، نجلبها فوراً الآن
         if (allMatchesCache.length === 0) {
-            await fetch('http://localhost:3000/api/matches').catch(() => {});
+            await fetch(`http://localhost:${process.env.PORT || 3000}/api/matches`).catch(() => {});
         }
 
-        // 2. سؤال تفاعلي للجمهور مرة واحدة كل 10 دقائق (سواء أثناء المباراة أو الاستوديو)
+        const liveM = allMatchesCache.find(m => m.state === 'in' && m.id !== 'default-match');
+        if (liveM) {
+            const liveLine = await generateContinuousMatchCommentary(liveM);
+            return res.json({ text: liveLine, audioUrl: '/api/tts?text=' + encodeURIComponent(liveLine) });
+        }
+
+
         const now = Date.now();
-        if ((now - lastAudienceQuestionTime) >= (10 * 60 * 1000)) {
+        if ((now - lastAudienceQuestionTime) >= (15 * 60 * 1000)) {
             lastAudienceQuestionTime = now;
             const qText = AUDIENCE_QUESTIONS[fallbackIdx % AUDIENCE_QUESTIONS.length];
             fallbackIdx++;
             return res.json({ text: qText, audioUrl: '/api/tts?text=' + encodeURIComponent(qText) });
         }
 
-        // 5. وقت عدم وجود مباريات مباشرة: تحليل مستمر لمباريات اليوم القادمة ومواعيدها
-        const upcomingMatches = allMatchesCache.filter(m => m.state === 'pre' && m.id !== 'default-match');
+        let headlines = await fetchFreshSportsHeadlines();
+        let freshNews = headlines.find(h => !spokenNewsHistory.has(h.id) && !spokenNewsHistory.has(h.title));
+
+        if (!freshNews) {
+            liveSportsHeadlinesCache = [];
+            headlines = await fetchFreshSportsHeadlines();
+            freshNews = headlines.find(h => !spokenNewsHistory.has(h.id) && !spokenNewsHistory.has(h.title));
+        }
+
+        if (freshNews) {
+            spokenNewsHistory.add(freshNews.id);
+            spokenNewsHistory.add(freshNews.title);
+            const studioText = `من استوديو التحليل الرياضي المباشر: ${freshNews.title}. ${freshNews.detail !== freshNews.title ? freshNews.detail : ''}`;
+            return res.json({ text: studioText, audioUrl: '/api/tts?text=' + encodeURIComponent(studioText) });
+        }
+
+        const upcomingMatches = allMatchesCache.filter(m => m.state === 'pre' && m.id !== 'default-match' && !spokenNewsHistory.has('PRE_' + m.id));
         if (upcomingMatches.length > 0) {
-            const upMatch = upcomingMatches[upcomingMatchIdx % upcomingMatches.length];
-            upcomingMatchIdx++;
+            const upMatch = upcomingMatches[0];
+            spokenNewsHistory.add('PRE_' + upMatch.id);
 
             const homeAr = await formatTeamByOrigin(upMatch.homeName, upMatch.league);
             const awayAr = await formatTeamByOrigin(upMatch.awayName, upMatch.league);
@@ -592,28 +681,37 @@ app.get('/api/next-commentary', async (req, res) => {
                 minute: '2-digit',
                 hour12: true
             });
-            const matchTime = rawTime
-                .replace(/\s*م\.?$/g, ' مساءً')
-                .replace(/\s*ص\.?$/g, ' صباحاً');
-
-            const previewLines = [
-                `نترقب اليوم مواجهة قوية في ${upMatch.league} تجمع بين ${homeAr} و ${awayAr}، وتنطلق صافرة البداية في تمام الساعة ${matchTime}.`,
-                `قمة مرتقبة في جدول مباريات اليوم ضمن منافسات ${upMatch.league}، حيث يلتقي ${homeAr} ضد ${awayAr} في الساعة ${matchTime}.`,
-                `استوديو التحليل المباشر يضعكم في قلب الحدث قبل انطلاق مباراة ${homeAr} و ${awayAr} في ${upMatch.league} عند الساعة ${matchTime}.`
-            ];
-            const chosenPreview = previewLines[Math.floor(Math.random() * previewLines.length)];
-            return res.json({ text: chosenPreview, audioUrl: '/api/tts?text=' + encodeURIComponent(chosenPreview) });
+            const matchTime = rawTime.replace(/\s*م\.?$/g, ' مساءً').replace(/\s*ص\.?$/g, ' صباحاً');
+            const studioPreview = `في استوديو التحليل قبل انطلاق القمة: مواجهة مرتقبة في ${upMatch.league} تجمع بين ${homeAr} و ${awayAr} في تمام الساعة ${matchTime}، قراءة فنية منتظرة وصراع تكتيكي كبير بين المدربين.`;
+            return res.json({ text: studioPreview, audioUrl: '/api/tts?text=' + encodeURIComponent(studioPreview) });
         }
 
-        // 6. احتياطي أخير وإغلاق دالة التعليق الصوتي بشكل صحيح
-        const fallbackLines = [
-            'تغطية حية ومستمرة لأهم أخبار الملاعب الأوروبية والعربية في استوديو البث المباشر.',
-            'تابع معنا أحدث النتائج والإحصائيات لحظة بلحظة في استوديو تيربو لايف.'
-        ];
-        const chosenText = fallbackLines[fallbackIdx % fallbackLines.length];
-        fallbackIdx++;
+        const finishedMatches = allMatchesCache.filter(m => m.state === 'post' && m.id !== 'default-match' && !spokenNewsHistory.has('POST_' + m.id));
+        if (finishedMatches.length > 0) {
+            const finM = finishedMatches[0];
+            spokenNewsHistory.add('POST_' + finM.id);
 
-        res.json({ text: chosenText, audioUrl: '/api/tts?text=' + encodeURIComponent(chosenText) });
+            const homeAr = await formatTeamByOrigin(finM.homeName, finM.league);
+            const awayAr = await formatTeamByOrigin(finM.awayName, finM.league);
+            const postAnalysis = `قراءة تحليلية لنتائج الجولة في ${finM.league}: انتهت مواجهة ${homeAr} و ${awayAr} بنتيجة ${finM.homeScore} مقابل ${finM.awayScore}، أداء لافت وأرقام مميزة رصدتها كاميرات التحليل الفني.`;
+            return res.json({ text: postAnalysis, audioUrl: '/api/tts?text=' + encodeURIComponent(postAnalysis) });
+        }
+
+        if (spokenNewsHistory.size > 0) {
+            spokenNewsHistory.clear();
+            liveSportsHeadlinesCache = [];
+            const newestCycle = await fetchFreshSportsHeadlines();
+            if (newestCycle.length > 0) {
+                const item = newestCycle[0];
+                spokenNewsHistory.add(item.id);
+                spokenNewsHistory.add(item.title);
+                const textOut = `تحديثات جديدة في استوديو التحليل الرياضي: ${item.title}. ${item.detail !== item.title ? item.detail : ''}`;
+                return res.json({ text: textOut, audioUrl: '/api/tts?text=' + encodeURIComponent(textOut) });
+            }
+        }
+
+        const defaultLine = 'نواصل معكم التغطية التحليلية الحية من استوديو تيربو لايف لأحدث أخبار الملاعب والصفقات واستعدادات الأندية الكبرى لمباريات اليوم.';
+        res.json({ text: defaultLine, audioUrl: '/api/tts?text=' + encodeURIComponent(defaultLine) });
     } catch (e) {
         res.status(500).end();
     }
@@ -692,6 +790,85 @@ app.get('/api/player-photo', async (req, res) => {
         res.json({ url: '' });
     }
 });
+
+
+
+let activeTikTokConn = null;
+
+io.on('connection', (socket) => {
+    socket.on('connectTikTok', async ({ username, sessionId }) => {
+        try {
+            if (activeTikTokConn) {
+                try { activeTikTokConn.disconnect(); } catch (e) {}
+                activeTikTokConn = null;
+            }
+            const cleanUser = (username || '').replace(/^@/, '').trim();
+            if (!cleanUser) return socket.emit('tiktokStatus', { connected: false, error: 'يرجى إدخال اسم المستخدم' });
+
+            const options = { processInitialData: false, enableExtendedGiftInfo: true };
+            if (sessionId) options.sessionId = sessionId;
+
+            const conn = new TikTokConnector(cleanUser, options);
+            activeTikTokConn = conn;
+
+            await conn.connect();
+            socket.emit('tiktokStatus', { connected: true });
+
+            conn.on('chat', (data) => {
+                io.emit('newChat', {
+                    user: data.nickname || data.uniqueId,
+                    avatar: data.profilePictureUrl,
+                    comment: data.comment
+                });
+                io.emit('newComment', {
+                    user: data.nickname || data.uniqueId,
+                    comment: data.comment
+                });
+            });
+
+            conn.on('like', (data) => {
+                io.emit('newLike', {
+                    user: data.nickname || data.uniqueId,
+                    avatar: data.profilePictureUrl,
+                    count: data.likeCount || 1,
+                    likeCount: data.likeCount || 1
+                });
+            });
+
+            conn.on('gift', (data) => {
+                if (data.giftType === 1 && !data.repeatEnd) return;
+                io.emit('thankGift', {
+                    user: data.nickname || data.uniqueId,
+                    avatar: data.profilePictureUrl,
+                    giftName: data.giftName || 'الهدية',
+                    giftImg: data.giftPictureUrl || '',
+                    count: data.repeatCount || 1
+                });
+            });
+
+            conn.on('follow', (data) => {
+                io.emit('newFollow', {
+                    user: data.nickname || data.uniqueId,
+                    avatar: data.profilePictureUrl
+                });
+            });
+
+            conn.on('share', (data) => {
+                io.emit('newShare', {
+                    user: data.nickname || data.uniqueId,
+                    avatar: data.profilePictureUrl
+                });
+            });
+
+            conn.on('streamEnd', () => {
+                io.emit('tiktokStatus', { connected: false, error: 'انتهى البث المباشر على تيك توك' });
+            });
+        } catch (err) {
+            socket.emit('tiktokStatus', { connected: false, error: err?.message || 'تأكد أن الحساب في وضع البث المباشر الآن' });
+        }
+    });
+});
+
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
